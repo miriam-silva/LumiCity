@@ -1,0 +1,16 @@
+# Opcional para quem já usa Docker. Não é necessário no caminho XAMPP do LEIA-ME.
+services:
+  db:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ROOT_PASSWORD: localdev_only_change_me
+      MARIADB_DATABASE: lumicity
+      MARIADB_USER: lumicity
+      MARIADB_PASSWORD: localdev_only_change_me
+    ports:
+      - "127.0.0.1:3307:3306"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+volumes:
+  mariadb_data:

@@ -1,0 +1,37 @@
+LumiCity V9 - interface compacta e login Google opcional
+
+1. FAÇA BACKUP do diretório LumiCity e exporte o banco lumicity pelo phpMyAdmin.
+2. Pare o servidor PHP (Ctrl+C).
+3. Copie os arquivos desta pasta LumiCity sobre C:\xampp\htdocs\LumiCity.
+4. Importe database/migracao_v9.sql UMA UNICA VEZ no banco lumicity.
+5. Reinicie INICIAR-LUMICITY.bat e pressione Ctrl+F5 no navegador.
+
+CONTROLES DE ACESSIBILIDADE
+A- e A+ mudam a fonte. Dois controles deslizantes alternam tema escuro e alto contraste, sem ocupar um painel grande. Na tela de login as preferências são temporárias; dentro do sistema são individuais por usuário.
+
+ATIVAR GOOGLE DE VERDADE (OPCIONAL, SEM SENHA GOOGLE NO LUMICITY)
+A. Acesse https://console.cloud.google.com/auth/overview e crie um projeto de testes.
+B. Configure a marca/nome LumiCity e o publico Externo em Google Auth Platform.
+C. Crie um cliente OAuth do tipo Aplicativo da Web.
+D. Em Origens JavaScript autorizadas, adicione exatamente http://127.0.0.1:8085
+   (se usar http://localhost:8085, adicione essa origem tambem).
+E. Copie APENAS o ID de cliente publico, terminado em apps.googleusercontent.com.
+F. Renomeie google-config.local.cmd.example para google-config.local.cmd, edite o arquivo e substitua COLE_AQUI_SEU_CLIENT_ID. Nao envie client secrets nem tokens.
+G. Reinicie o servidor PHP e recarregue a pagina com Ctrl+F5.
+H. Para usar em testes, adicione as contas de teste na tela Publico (Audience) do Google se solicitado.
+
+Novo Google: cadastrado apenas como cidadao; administrador/gestor/manutencao jamais sao criados por Google.
+Conta LumiCity existente: entre primeiro com senha e use Vincular conta Google em Meu perfil.
+O sistema nunca associa contas somente pelo e-mail automaticamente.
+A verificacao do ID token usa a API oficial tokeninfo, adequada para prototipo local; em producao recomenda-se SDK oficial de verificacao de tokens e HTTPS.
+Esta versao nao usa credenciais privadas OAuth nem exige configurar CLIENT_SECRET.
+
+TESTES
+- Abra a entrada e clique A+ duas vezes: fonte deve crescer.
+- Alterne o modo escuro e o alto contraste, recarregue e teste cadastro.
+- Sem GOOGLE_CLIENT_ID: nenhuma opcao Google deve ser exibida.
+- Com CLIENT_ID valido: deve aparecer o botao Google.
+- Acesse com conta Google nova e confira perfil cidadao.
+- Confira que um email de conta local existente exige vinculacao, sem criar duplicata.
+
+ATENCAO: o login Google precisa de internet. O teste completo com Google Cloud/MariaDB nao foi realizado neste ambiente.
