@@ -120,3 +120,62 @@ html,body{min-height:100%;overflow-x:hidden}.shell{align-items:stretch}.sidebar{
 .google-link-box{background:var(--panel-bg,#fff);border:1px solid #dae4ec;border-radius:14px;padding:22px;margin-top:16px;}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;}
 @media(max-width:680px){.compact-access{border-radius:14px!important;gap:7px}.auth-card h1{font-size:1.8em}}
+
+/* V10 — monitoramento responsivo */
+.monitor-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+#monitor-data{overflow-x:auto}#monitor-status{padding:10px 2px;margin-bottom:12px}
+@media(max-width:850px){.monitor-toolbar{align-items:stretch}.monitor-toolbar .btn{flex:1}.kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+/* V11 — dashboard, estados e filtros */
+.dashboard-monitor-btn{display:inline-flex!important;margin:12px 0 24px!important;align-items:center;min-height:42px}
+.measure-filters{display:grid;grid-template-columns:repeat(4,minmax(125px,1fr));gap:9px;padding:14px 18px;border-bottom:1px solid #e7edf3}.measure-filters label{font-size:12px;font-weight:650;display:grid;gap:5px}.measure-filters input,.measure-filters select{width:100%;border:1px solid #cbd8e8;border-radius:8px;padding:9px;background:#fff;color:#27334b}
+.maintenance-approval{margin-bottom:20px}.maintenance-approval input,.maintenance-approval select,.maintenance-approval textarea{width:100%;margin:10px 0 16px;border:1px solid #cad7e8;border-radius:9px;padding:11px}.maintenance-approval label{display:block;font-weight:650;font-size:12px}
+.pill.normal,.pill.ligada,.pill.resolvida,.pill.concluida{background:#dff6e9!important;color:#126d44!important}.pill.alerta_de_anomalia,.pill.falha,.pill.possivel_falha{background:#ffe1e0!important;color:#a52828!important}.pill.sem_leitura_recente,.pill.pendente,.pill.aberta{background:#fff0cf!important;color:#875710!important}.pill.confirmada,.pill.em_andamento{background:#dbeafe!important;color:#1e55a3!important}.pill.descartada{background:#e9edf2!important;color:#596575!important}
+.dark-mode .measure-filters input,.dark-mode .measure-filters select,.dark-mode .maintenance-approval textarea,.dark-mode .maintenance-approval select{background:#162640;color:#f7fbff;border-color:#57708c}
+@media(max-width:850px){.measure-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.auth-register-note{font-size:11px;color:#718398;text-align:center;margin:9px 0 0!important}.dark-mode .auth-register-note{color:#c8d5e7}
+
+/* V12 — alertas e equipe técnica */
+.monitor-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:190px}
+.monitor-actions .btn{white-space:nowrap}
+.dark-mode .google-link-box{background:#1b2c46!important;border-color:#536d8c!important;color:#f1f7ff!important}
+.dark-mode .google-link-box h2,.dark-mode .google-link-box h3,.dark-mode .google-link-box strong,.dark-mode .google-link-box p{color:#f1f7ff!important}
+.dark-mode .google-link-box .helper,.dark-mode .google-link-box small{color:#c2d4ec!important}
+.dark-mode .google-link-box .btn.light{background:#253b5c!important;color:#f1f7ff!important;border-color:#7189aa!important}
+.high-contrast.dark-mode .google-link-box{border:2px solid #ffde7a!important}
+@media(max-width:1050px){.monitor-actions{min-width:0}.monitor-actions .btn{flex:1}}
+
+/* V13: paginação do histórico e associação explícita de reclamações */
+.pagination-controls{display:flex;align-items:center;justify-content:center;gap:1rem;padding:18px;flex-wrap:wrap}
+.linked-report-row{display:flex;align-items:flex-start;gap:12px;padding:12px;border:1px solid var(--border,#dfe6ee);border-radius:10px;margin:8px 0;line-height:1.45}
+.linked-report-row input{width:18px;height:18px;flex-shrink:0;margin-top:2px}
+
+/* V14 — cores de acompanhamento, vínculos e auditoria paginada */
+.pill{font-weight:700}
+.pill.resolvida,.pill.concluida,.pill.normal,.pill.ligada{background:#ddf5e5!important;color:#12683e!important}
+.pill.descartada,.pill.nao_confirmado{background:#e9edf3!important;color:#47566c!important}
+.pill.pendente,.pill.aberta{background:#fff1d2!important;color:#81540d!important}
+.pill.confirmada,.pill.em_andamento{background:#dceafa!important;color:#1a4e91!important}
+.pill.alerta_de_anomalia,.pill.falha{background:#fde1df!important;color:#aa2222!important}
+.order-ref{font-size:11px;font-weight:600;color:#4f6886;margin-top:7px}
+.linked-order-info{border-left:3px solid #1aa58f;padding:9px 12px;background:#edf7f7;color:#254b58;border-radius:5px;margin:13px 0}
+.linked-order-info.compact{margin:7px 0;padding:5px 9px;font-size:12px}
+.dark-mode .order-ref{color:#bfd3f3}
+.dark-mode .linked-order-info{background:#203e4b;color:#e2f8f4}
+@media(max-width:700px){.pagination-controls{gap:8px}.pagination-controls .btn{font-size:12px}}
+
+/* V15: filtros e informações técnicas sem alterar a identidade visual */
+.network-filter-bar{display:flex;flex-wrap:wrap;gap:12px;align-items:end}.network-filter-bar label{display:grid;gap:6px;flex:1;min-width:200px;font-weight:650;font-size:12px}.network-filter-bar input,.network-filter-bar select{width:100%;margin:0}.network-filter-bar .helper{min-width:140px}.repair-note{margin-top:8px;padding:10px 12px;background:#e9f5f2;border-left:3px solid #22aa93;border-radius:7px;color:#235a50;font-size:12px;white-space:pre-wrap}.pagination-controls{display:flex;gap:15px;align-items:center;justify-content:center;padding:15px;flex-wrap:wrap}body.dark .repair-note,.dark-mode .repair-note{background:#1c3e44;color:#d5f7ef}.panel-body input.search{width:100%;margin:8px 0 14px}.panel-body select{width:100%;margin:8px 0 14px}
+
+/* V16: cenários IoT com a organização visual original de linhas compactas. */
+#scenario-list{display:grid;gap:10px}
+.scenario-device-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,250px);align-items:center;gap:16px;padding:13px 16px;border:1px solid #e7edf4;border-radius:11px;background:#f7f9fc}
+.scenario-device-label{display:grid;gap:5px;min-width:0;overflow-wrap:anywhere;color:#1d3150;font-size:13px}
+.scenario-device-label small{color:#71829b;font-size:12px}
+#scenario-list .scenario-device-row select{width:100%;max-width:250px;margin:0;padding:10px 12px;border:1px solid #cbd8e8;border-radius:9px;background:#fff;color:#1d3150;font:inherit}
+.dark-mode .scenario-device-row{background:#243651;border-color:#405774}
+.dark-mode .scenario-device-label{color:#edf4ff}
+.dark-mode .scenario-device-label small{color:#b7c9e2}
+.dark-mode #scenario-list .scenario-device-row select{background:#13243b;color:#fff;border-color:#5a7294}
+@media(max-width:650px){.scenario-device-row{grid-template-columns:1fr;gap:10px}#scenario-list .scenario-device-row select{max-width:none}}
