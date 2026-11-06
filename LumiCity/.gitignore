@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+google-config.local.cmd
+**/google-config.local.cmd
+**/uploads/
+**/storage/
+*.log

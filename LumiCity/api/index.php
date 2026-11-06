@@ -250,16 +250,171 @@ if($action==='users_create'&&$method==='POST'){
  if(!filter_var($v['email']??'',FILTER_VALIDATE_EMAIL)||strlen((string)($v['senha']??''))<10||!in_array($v['perfil']??'', ['administrador','gestor','manutencao','cidadao'],true)||!trim((string)($v['nome']??'')))jsonout(['erro'=>'Confira os dados do usuário e a senha (mínimo 10 caracteres).'],422);
  $id=execid($db,'INSERT INTO usuarios (nome,email,senha_hash,perfil,trocar_senha) VALUES (?,?,?,?,1)',[trim($v['nome']),$v['email'],password_hash($v['senha'],PASSWORD_DEFAULT),$v['perfil']]);audit($db,$u['id'],'criar_usuario','usuarios',(string)$id);jsonout(['ok'=>true,'id'=>$id]);
 }
-if($action==='maintenance_status'&&$method==='POST'){
- require_user(['administrador','gestor','manutencao']);csrf_check();$v=body();$status=$v['status']??'';
- if(!in_array($status,['em_andamento','concluida'],true))jsonout(['erro'=>'Status inválido'],422);
- $before=$status==='em_andamento'?'aberta':'em_andamento';
- $s=$db->prepare('UPDATE manutencoes SET status=?,concluida_em=IF(?=\'concluida\',NOW(),concluida_em) WHERE id=? AND status=?');$s->execute([$status,$status,$v['id']??0,$before]);
- if(!$s->rowCount())jsonout(['erro'=>'Transição não permitida'],409);
- if($status==='concluida'){$s=$db->prepare('UPDATE ocorrencias SET status=\'resolvida\',ultima_movimentacao_em=NOW() WHERE id=(SELECT ocorrencia_id FROM manutencoes WHERE id=?)');$s->execute([$v['id']]);}else{$db->prepare('UPDATE ocorrencias SET ultima_movimentacao_em=NOW() WHERE id=(SELECT ocorrencia_id FROM manutencoes WHERE id=?)')->execute([$v['id']]);}
- audit($db,$u['id'],'atualizar_manutencao','manutencoes',(string)$v['id'],$status);jsonout(['ok'=>true]);
+// V11: evidências de conclusão ficam fora de htdocs e só são servidas com sessão.
+function maintenance_photo_dir(): string {return dirname(__DIR__,3).DIRECTORY_SEPARATOR.'lumicity_maintenance_uploads';}
+if($action==='maintenance_photos'){require_user(['administrador','gestor','manutencao']);$id=(int)($_GET['id']??0);$q=$db->prepare('SELECT id FROM manutencao_fotos WHERE manutencao_id=? ORDER BY id');$q->execute([$id]);jsonout(['fotos'=>$q->fetchAll()]);}
+if($action==='maintenance_photo'&&$method==='GET'){
+ $id=(int)($_GET['id']??0);$q=$db->prepare('SELECT arquivo,mime FROM manutencao_fotos WHERE id=?');$q->execute([$id]);$f=$q->fetch();if(!$f)jsonout(['erro'=>'Foto não encontrada'],404);
+ $path=maintenance_photo_dir().DIRECTORY_SEPARATOR.$f['arquivo'];if(!is_file($path))jsonout(['erro'=>'Arquivo indisponível'],404);
+ header('Content-Type: '.$f['mime']);header('Content-Disposition: inline; filename="evidencia-'.$id.'"');header('Cache-Control: private, no-store');header('X-Content-Type-Options: nosniff');readfile($path);exit;
 }
-if($action==='dashboard'){require_user(['administrador','gestor','manutencao']);
+if($action==='maintenance_complete'&&$method==='POST'){
+ require_user(['manutencao']);csrf_check();$id=(int)($_POST['id']??0);$nota=trim((string)($_POST['nota']??''));
+ if(mb_strlen($nota)<12||mb_strlen($nota)>2000)jsonout(['erro'=>'Descreva o reparo realizado (12 a 2000 caracteres)'],422);
+ $q=$db->prepare('SELECT id,ocorrencia_id,status,responsavel_id FROM manutencoes WHERE id=?');$q->execute([$id]);$ord=$q->fetch();
+ if(!$ord||$ord['status']!=='em_andamento'||(int)$ord['responsavel_id']!==(int)$u['id'])jsonout(['erro'=>'Ordem não iniciada por você'],403);
+ $files=$_FILES['fotos']??null;if(!$files||!is_array($files['name']??null)||count($files['name'])<1||count($files['name'])>3)jsonout(['erro'=>'Anexe de 1 a 3 fotografias'],422);
+ $allowed=['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp'];$mimeDetector=new finfo(FILEINFO_MIME_TYPE);$photos=[];
+ foreach($files['name'] as $i=>$name){$tmp=$files['tmp_name'][$i]??'';if(($files['error'][$i]??1)!==UPLOAD_ERR_OK||($files['size'][$i]??0)<1||($files['size'][$i]??0)>5*1024*1024||!is_uploaded_file($tmp))jsonout(['erro'=>'Foto inválida (limite 5 MB)'],422);$mime=$mimeDetector->file($tmp);if(!isset($allowed[$mime])||getimagesize($tmp)===false)jsonout(['erro'=>'Envie JPG, PNG ou WebP'],422);$photos[]=[$tmp,$mime,$allowed[$mime]];}
+ $dir=maintenance_photo_dir();if(!is_dir($dir)&&!mkdir($dir,0700,true)&&!is_dir($dir))jsonout(['erro'=>'Falha no diretório de evidências'],500);
+ $saved=[];try{$db->beginTransaction();
+ foreach($photos as [$tmp,$mime,$ext]){$name=bin2hex(random_bytes(20)).'.'.$ext;if(!move_uploaded_file($tmp,$dir.DIRECTORY_SEPARATOR.$name))throw new RuntimeException('Falha ao armazenar foto');$saved[]=$dir.DIRECTORY_SEPARATOR.$name;execid($db,'INSERT INTO manutencao_fotos (manutencao_id,arquivo,mime) VALUES (?,?,?)',[$id,$name,$mime]);}
+ $q=$db->prepare("UPDATE manutencoes SET status='concluida',concluida_em=NOW(),descricao=CONCAT(COALESCE(descricao,''), '\nReparo: ', ?) WHERE id=? AND status='em_andamento'");$q->execute([$nota,$id]);
+ $q=$db->prepare("UPDATE ocorrencias SET status='resolvida',ultima_movimentacao_em=NOW() WHERE id=?");$q->execute([$ord['ocorrencia_id']]);
+ // Encerrar APENAS os relatos vinculados explicitamente pela gestão a esta ordem.
+ $linked=$db->prepare("UPDATE ocorrencias o JOIN ordem_relatos v ON v.ocorrencia_id=o.id SET o.status='resolvida',o.ultima_movimentacao_em=NOW() WHERE v.manutencao_id=? AND o.status IN ('pendente','confirmada')");$linked->execute([$id]);
+ // Ambiente SIMULADO: registrar que a manutenção fez o cenário retornar ao normal.
+ // O monitoramento SÓ mostrará normal após a PRÓXIMA medição do motor; não inventamos leitura.
+ $reset=$db->prepare("UPDATE simulacao_config c JOIN dispositivos d ON d.id=c.dispositivo_id JOIN luminarias l ON l.id=d.luminaria_id JOIN ocorrencias o ON o.luminaria_id=l.id SET c.cenario='normal' WHERE o.id=?");$reset->execute([$ord['ocorrencia_id']]);
+
+ audit($db,$u['id'],'concluir_manutencao_com_fotos','manutencoes',(string)$id,$nota);$db->commit();jsonout(['ok'=>true,'fotos'=>count($photos)]);
+ }catch(Throwable $e){if($db->inTransaction())$db->rollBack();foreach($saved as $path)@unlink($path);throw $e;}
+}
+// Relação explícita entre uma ordem e reclamações sobre a MESMA luminária.
+if($action==='maintenance_related_reports'){
+ require_user(['administrador','gestor']);$id=(int)($_GET['id']??0);
+ $q=$db->prepare('SELECT o.luminaria_id FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id WHERE m.id=?');$q->execute([$id]);$lid=$q->fetchColumn();if(!$lid)jsonout(['erro'=>'Ordem inexistente'],404);
+ $q=$db->prepare("SELECT o.id,o.descricao,o.status,o.criado_em,CASE WHEN v.ocorrencia_id IS NULL THEN 0 ELSE 1 END AS vinculado FROM ocorrencias o LEFT JOIN ordem_relatos v ON v.ocorrencia_id=o.id AND v.manutencao_id=? WHERE o.luminaria_id=? AND o.cidadao_id IS NOT NULL AND o.status NOT IN ('descartada') ORDER BY o.id DESC LIMIT 100");$q->execute([$id,$lid]);jsonout(['relatos'=>$q->fetchAll()]);
+}
+if($action==='maintenance_link_reports'&&$method==='POST'){
+ require_user(['administrador','gestor']);csrf_check();$v=body();$order=(int)($v['id']??0);$ids=$v['relatos']??null;
+ if(!$order||!is_array($ids)||count($ids)>100)jsonout(['erro'=>'Seleção inválida'],422);
+ $q=$db->prepare('SELECT m.status,o.luminaria_id FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id WHERE m.id=?');$q->execute([$order]);$ord=$q->fetch();if(!$ord)jsonout(['erro'=>'Ordem não encontrada'],404);
+ $clean=array_values(array_unique(array_map('intval',$ids)));if(count(array_filter($clean,fn($i)=>$i<=0)))jsonout(['erro'=>'ID de relato inválido'],422);
+ $db->beginTransaction();try{
+  $db->prepare('DELETE FROM ordem_relatos WHERE manutencao_id=?')->execute([$order]);
+  $check=$db->prepare("SELECT id FROM ocorrencias WHERE id=? AND luminaria_id=? AND cidadao_id IS NOT NULL AND status <> 'descartada'");
+  $add=$db->prepare('INSERT INTO ordem_relatos(manutencao_id,ocorrencia_id) VALUES (?,?)');
+  $finish=$db->prepare("UPDATE ocorrencias SET status='resolvida',ultima_movimentacao_em=NOW() WHERE id=? AND status IN ('pendente','confirmada')");
+  foreach($clean as $rid){$check->execute([$rid,$ord['luminaria_id']]);if(!$check->fetchColumn())throw new InvalidArgumentException('Relato não corresponde ao equipamento da ordem');$add->execute([$order,$rid]);if($ord['status']==='concluida')$finish->execute([$rid]);}
+  audit($db,$u['id'],'vincular_relatos_ordem','manutencoes',(string)$order,implode(',',$clean));$db->commit();jsonout(['ok'=>true,'quantidade'=>count($clean)]);
+ }catch(InvalidArgumentException $e){$db->rollBack();jsonout(['erro'=>$e->getMessage()],422);}catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+}
+if($action==='history_page'){
+ require_user(['administrador','gestor']);$page=max(1,min(100000,(int)($_GET['page']??1)));$size=20;$offset=($page-1)*$size;
+ $total=(int)$db->query('SELECT COUNT(*) FROM medicoes')->fetchColumn();
+ $q=$db->prepare('SELECT m.id,m.dispositivo_id,d.device_id,m.timestamp_medicao,m.luminosidade,m.corrente,m.tensao,m.consumo_energia,m.estado_luminaria,m.origem,a.tipo AS analise_tipo FROM medicoes m JOIN dispositivos d ON d.id=m.dispositivo_id LEFT JOIN analises_ia a ON a.medicao_id=m.id ORDER BY m.id DESC LIMIT :lim OFFSET :off');$q->bindValue(':lim',$size,PDO::PARAM_INT);$q->bindValue(':off',$offset,PDO::PARAM_INT);$q->execute();jsonout(['dados'=>$q->fetchAll(),'pagina'=>$page,'por_pagina'=>$size,'total'=>$total,'paginas'=>max(1,(int)ceil($total/$size))]);
+}
+// V14 — auditoria paginada, sem descarregar centenas de registros na interface.
+if($action==='audit_page'){
+ require_user(['administrador']);
+ $page=max(1,min(100000,(int)($_GET['page']??1)));$size=20;$total=(int)$db->query('SELECT COUNT(*) FROM auditoria')->fetchColumn();
+ $pages=max(1,(int)ceil($total/$size));$page=min($page,$pages);$offset=($page-1)*$size;
+ $q=$db->prepare('SELECT a.id,a.usuario_id,u.nome AS usuario_nome,a.acao,a.entidade,a.entidade_id,a.criado_em FROM auditoria a LEFT JOIN usuarios u ON u.id=a.usuario_id ORDER BY a.id DESC LIMIT :limit OFFSET :offset');
+ $q->bindValue(':limit',$size,PDO::PARAM_INT);$q->bindValue(':offset',$offset,PDO::PARAM_INT);$q->execute();
+ jsonout(['dados'=>$q->fetchAll(),'pagina'=>$page,'paginas'=>$pages,'total'=>$total,'por_pagina'=>$size]);
+}
+// Ação explícita para reparos históricos: a confirmação técnica não falsifica leituras já registradas.
+if($action==='confirm_simulated_recovery'&&$method==='POST'){
+ require_user(['administrador']);csrf_check();$v=body();$id=(int)($v['ordem_id']??0);
+ if($id<=0||($v['confirmacao']??'')!=='NORMALIZAR')jsonout(['erro'=>'Confirmação inválida'],422);
+ $q=$db->prepare("SELECT m.id,m.concluida_em,m.status,o.luminaria_id FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id WHERE m.id=?");$q->execute([$id]);$ord=$q->fetch();
+ if(!$ord||$ord['status']!=='concluida')jsonout(['erro'=>'Somente ordens concluídas podem ter recuperação confirmada'],409);
+ $db->beginTransaction();try{
+  $q=$db->prepare("INSERT INTO simulacao_config(dispositivo_id,cenario) SELECT d.id,'normal' FROM dispositivos d WHERE d.luminaria_id=? AND d.ativo=1 ON DUPLICATE KEY UPDATE cenario='normal'");$q->execute([$ord['luminaria_id']]);
+  if(!$q->rowCount()) { $check=$db->prepare('SELECT id FROM dispositivos WHERE luminaria_id=? AND ativo=1');$check->execute([$ord['luminaria_id']]);if(!$check->fetchColumn())throw new InvalidArgumentException('Nenhum dispositivo ativo vinculado à luminária'); }
+  audit($db,$u['id'],'confirmar_recuperacao_simulada','manutencoes',(string)$id,'Cenário normal solicitado; aguardar nova leitura do motor IoT');
+  $db->commit();jsonout(['ok'=>true,'mensagem'=>'Cenário normal configurado. Aguarde uma nova medição para confirmar a recuperação.']);
+ }catch(InvalidArgumentException $e){$db->rollBack();jsonout(['erro'=>$e->getMessage()],422);}catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+}
+// Pesquisa paginável da rede, sem limitar a consulta aos primeiros 250 cadastros.
+if($action==='network_search'){
+ $q=trim((string)($_GET['q']??''));$bairro=trim((string)($_GET['bairro']??''));$limit=max(1,min(1000,(int)($_GET['limit']??250)));
+ if(mb_strlen($q)>100||mb_strlen($bairro)>100)jsonout(['erro'=>'Pesquisa muito longa'],422);
+ $sql='SELECT id,codigo,bairro,endereco,latitude,longitude FROM postes WHERE ativo=1';$params=[];
+ if($q!==''){$sql.=' AND (codigo LIKE ? OR bairro LIKE ? OR endereco LIKE ?)';$params=array_merge($params,array_fill(0,3,'%'.$q.'%'));}
+ if($bairro!==''){$sql.=' AND bairro=?';$params[]=$bairro;}
+ $sql.=' ORDER BY bairro,codigo LIMIT '.$limit;$stmt=$db->prepare($sql);$stmt->execute($params);jsonout(['postes'=>$stmt->fetchAll()]);
+}
+if($action==='technician_history'){
+ require_user(['manutencao']);$page=max(1,(int)($_GET['page']??1));$size=15;
+ $count=$db->prepare('SELECT COUNT(*) FROM manutencoes WHERE responsavel_id=?');$count->execute([$u['id']]);$total=(int)$count->fetchColumn();$pages=max(1,(int)ceil($total/$size));$page=min($page,$pages);$offset=($page-1)*$size;
+ $query=$db->prepare('SELECT m.id,m.status,m.aberta_em,m.concluida_em,m.descricao,o.descricao AS relato_descricao,p.codigo AS poste_codigo,p.bairro FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id WHERE m.responsavel_id=:uid ORDER BY m.id DESC LIMIT :lim OFFSET :off');$query->bindValue(':uid',$u['id'],PDO::PARAM_INT);$query->bindValue(':lim',$size,PDO::PARAM_INT);$query->bindValue(':off',$offset,PDO::PARAM_INT);$query->execute();jsonout(['ordens'=>$query->fetchAll(),'pagina'=>$page,'paginas'=>$pages,'total'=>$total]);
+}
+if($action==='technician_summary'){
+ require_user(['manutencao']);$query=$db->prepare("SELECT m.id,m.status,m.concluida_em,m.descricao,p.codigo AS poste_codigo FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id WHERE m.responsavel_id=? ORDER BY m.id DESC LIMIT 1000");$query->execute([$u['id']]);$all=$query->fetchAll();jsonout(['resumo'=>['total'=>count($all),'andamento'=>count(array_filter($all,fn($x)=>$x['status']==='em_andamento')),'concluidas'=>count(array_filter($all,fn($x)=>$x['status']==='concluida'))],'ordens'=>array_values(array_filter($all,fn($x)=>$x['status']==='concluida'))]);
+}
+if($action==='maintenance_queue'){
+ require_user(['administrador','gestor','manutencao']);
+ $sql="SELECT m.id,m.ocorrencia_id,m.responsavel_id,m.status,m.descricao,m.aberta_em,m.concluida_em,p.codigo poste_codigo,p.bairro,o.descricao AS relato_descricao,o.status AS ocorrencia_status,u.nome AS tecnico,(SELECT COUNT(*) FROM manutencao_fotos f WHERE f.manutencao_id=m.id) AS fotos_total,(SELECT GROUP_CONCAT(v.ocorrencia_id ORDER BY v.ocorrencia_id SEPARATOR ',') FROM ordem_relatos v WHERE v.manutencao_id=m.id) AS relatos_vinculados FROM manutencoes m JOIN ocorrencias o ON o.id=m.ocorrencia_id JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id LEFT JOIN usuarios u ON u.id=m.responsavel_id";
+ if($u['perfil']==='manutencao'){$sql.=" WHERE m.status='aberta' OR m.responsavel_id=:uid";}
+ $sql.=" ORDER BY FIELD(m.status,'aberta','em_andamento','concluida'),m.id DESC LIMIT 250";
+ $stmt=$db->prepare($sql);if($u['perfil']==='manutencao')$stmt->bindValue(':uid',$u['id'],PDO::PARAM_INT);$stmt->execute();$rows=$stmt->fetchAll();
+ jsonout(['ordens'=>$rows]);
+}
+if($action==='maintenance_take'&&$method==='POST'){
+ require_user(['manutencao']);csrf_check();$id=(int)(body()['id']??0);
+ $s=$db->prepare("UPDATE manutencoes SET status='em_andamento',responsavel_id=? WHERE id=? AND status='aberta'");$s->execute([$u['id'],$id]);if(!$s->rowCount())jsonout(['erro'=>'Ordem indisponível'],409);
+ $db->prepare('UPDATE ocorrencias SET ultima_movimentacao_em=NOW() WHERE id=(SELECT ocorrencia_id FROM manutencoes WHERE id=?)')->execute([$id]);audit($db,$u['id'],'assumir_manutencao','manutencoes',(string)$id);jsonout(['ok'=>true]);
+}
+if($action==='maintenance_status'&&$method==='POST'){jsonout(['erro'=>'Utilize o fluxo da equipe de manutenção com evidência fotográfica'],409);}
+
+
+if($action==='sim_state'){
+ require_user(['administrador']);
+ $q=$db->query("SELECT d.id,d.device_id,p.codigo AS poste,c.cenario FROM dispositivos d JOIN luminarias l ON l.id=d.luminaria_id JOIN postes p ON p.id=l.poste_id LEFT JOIN simulacao_config c ON c.dispositivo_id=d.id WHERE d.ativo=1 AND p.ativo=1 ORDER BY p.codigo,d.device_id LIMIT 500");
+ jsonout(['dispositivos'=>$q->fetchAll()]);
+}
+if($action==='sim_set_scenario'&&$method==='POST'){
+ require_user(['administrador']);csrf_check();$v=body();$id=(int)($v['dispositivo_id']??0);$scenario=(string)($v['cenario']??'');
+ if($id<1||!in_array($scenario,['normal','falha','consumo'],true))jsonout(['erro'=>'Cenário ou dispositivo inválido'],422);
+ $check=$db->prepare('SELECT id FROM dispositivos WHERE id=? AND ativo=1');$check->execute([$id]);if(!$check->fetchColumn())jsonout(['erro'=>'Dispositivo indisponível'],404);
+ $st=$db->prepare('INSERT INTO simulacao_config (dispositivo_id,cenario) VALUES (?,?) ON DUPLICATE KEY UPDATE cenario=VALUES(cenario)');$st->execute([$id,$scenario]);
+ audit($db,$u['id'],'configurar_cenario_iot','dispositivos',(string)$id,$scenario);
+ jsonout(['ok'=>true]);
+}
+
+// V12: detalhes de alerta vinculados à medição e análise gravadas, sem criar uma OS.
+if($action==='alert_context'){
+ require_user(['administrador','gestor']);
+ $deviceId=trim((string)($_GET['device_id']??''));
+ if($deviceId===''||strlen($deviceId)>60)jsonout(['erro'=>'Identificador do dispositivo inválido'],422);
+ $q=$db->prepare('SELECT d.id,d.luminaria_id,p.codigo AS poste_codigo,p.bairro FROM dispositivos d JOIN luminarias l ON l.id=d.luminaria_id JOIN postes p ON p.id=l.poste_id WHERE d.device_id=? AND d.ativo=1 AND p.ativo=1');$q->execute([$deviceId]);$device=$q->fetch();if(!$device)jsonout(['erro'=>'Dispositivo não localizado'],404);
+ $q=$db->prepare('SELECT m.id,m.timestamp_medicao,m.consumo_energia,m.corrente,m.tensao,m.estado_luminaria FROM medicoes m WHERE m.dispositivo_id=? ORDER BY m.timestamp_medicao DESC,m.id DESC LIMIT 1');$q->execute([$device['id']]);$med=$q->fetch();$an=null;$occ=null;
+ if($med){$q=$db->prepare('SELECT id,tipo,score,justificativa FROM analises_ia WHERE medicao_id=?');$q->execute([$med['id']]);$an=$q->fetch()?:null;
+ if($an && in_array($an['tipo'],['possivel_falha','consumo_anormal'],true)){$q=$db->prepare("SELECT id,status FROM ocorrencias WHERE luminaria_id=? AND titulo=? AND status IN ('pendente','confirmada') ORDER BY id DESC LIMIT 1");$q->execute([$device['luminaria_id'],$an['tipo']]);$occ=$q->fetch()?:null;}}
+ jsonout(['poste_codigo'=>$device['poste_codigo'],'bairro'=>$device['bairro'],'medicao'=>$med?:null,'analise'=>$an,'ocorrencia'=>$occ]);
+}
+if($action==='alert_register'&&$method==='POST'){
+ require_user(['administrador','gestor']);csrf_check();$v=body();$medId=(int)($v['medicao_id']??0);
+ if($medId<1)jsonout(['erro'=>'Medição inválida'],422);
+ $q=$db->prepare('SELECT m.id,m.dispositivo_id,d.luminaria_id,a.id analise_id,a.tipo,a.justificativa FROM medicoes m JOIN dispositivos d ON d.id=m.dispositivo_id JOIN analises_ia a ON a.medicao_id=m.id JOIN luminarias l ON l.id=d.luminaria_id JOIN postes p ON p.id=l.poste_id WHERE m.id=? AND d.ativo=1 AND p.ativo=1');$q->execute([$medId]);$data=$q->fetch();
+ if(!$data||!in_array($data['tipo'],['possivel_falha','consumo_anormal'],true))jsonout(['erro'=>'Esta medição não possui anomalia registrada'],422);
+ $q=$db->prepare('SELECT id FROM medicoes WHERE dispositivo_id=? ORDER BY timestamp_medicao DESC,id DESC LIMIT 1');$q->execute([$data['dispositivo_id']]);if((int)$q->fetchColumn()!==$medId)jsonout(['erro'=>'Leitura desatualizada. Consulte novamente o monitoramento.'],409);
+ $db->beginTransaction();try{
+  $q=$db->prepare("SELECT id FROM ocorrencias WHERE luminaria_id=? AND titulo=? AND status IN ('pendente','confirmada') ORDER BY id DESC LIMIT 1");$q->execute([$data['luminaria_id'],$data['tipo']]);$existing=$q->fetchColumn();
+  if($existing){$db->commit();jsonout(['id'=>(int)$existing,'existing'=>true]);}
+  $id=execid($db,"INSERT INTO ocorrencias (luminaria_id,analise_id,titulo,descricao,status) VALUES (?,?,?,?,'pendente')",[$data['luminaria_id'],$data['analise_id'],$data['tipo'],$data['justificativa']]);
+  audit($db,$u['id'],'registrar_alerta_iot','ocorrencias',(string)$id);$db->commit();jsonout(['id'=>$id,'existing'=>false]);
+ }catch(Throwable $e){if($db->inTransaction())$db->rollBack();throw $e;}
+}
+
+if($action==='monitor_status'){
+ require_user(['administrador','gestor']);
+ $sql="SELECT d.device_id,d.id AS dispositivo_id,p.id AS poste_id,p.codigo AS poste_codigo,p.bairro,
+ m.timestamp_medicao,m.tensao,m.corrente,m.consumo_energia,m.estado_luminaria,a.tipo AS tipo_analise,
+ CASE WHEN m.id IS NULL OR m.timestamp_medicao < DATE_SUB(UTC_TIMESTAMP(),INTERVAL 3 MINUTE) THEN 'sem leitura recente'
+ WHEN a.tipo IN ('possivel_falha','consumo_anormal') THEN 'alerta de anomalia'
+ ELSE 'normal' END AS situacao
+ FROM dispositivos d JOIN luminarias l ON l.id=d.luminaria_id JOIN postes p ON p.id=l.poste_id
+ LEFT JOIN medicoes m ON m.id=(SELECT mm.id FROM medicoes mm WHERE mm.dispositivo_id=d.id ORDER BY mm.timestamp_medicao DESC,mm.id DESC LIMIT 1)
+ LEFT JOIN analises_ia a ON a.medicao_id=m.id WHERE d.ativo=1 AND p.ativo=1 ORDER BY p.bairro,p.codigo,d.device_id LIMIT 1000";
+ $rows=$db->query($sql)->fetchAll();$norm=0;$alerts=0;$missing=0;
+ foreach($rows as $row){if($row['situacao']==='normal')$norm++;elseif($row['situacao']==='alerta de anomalia')$alerts++;else $missing++;}
+ jsonout(['dispositivos'=>$rows,'resumo'=>['total'=>count($rows),'normais'=>$norm,'alertas'=>$alerts,'sem_leitura'=>$missing]]);
+}
+
+if($action==='dashboard'){require_user(['administrador','gestor']);
  $counts=[];foreach(['postes','luminarias','dispositivos','medicoes','ocorrencias','manutencoes'] as $tb)$counts[$tb]=(int)$db->query("SELECT COUNT(*) FROM $tb".($tb==='postes'?' WHERE ativo=1':''))->fetchColumn();
  $counts['pendentes']=(int)$db->query("SELECT COUNT(*) FROM ocorrencias WHERE status='pendente'")->fetchColumn();
  $med=$db->query('SELECT m.*,d.device_id,l.codigo AS luminaria,p.bairro FROM medicoes m JOIN dispositivos d ON d.id=m.dispositivo_id JOIN luminarias l ON l.id=d.luminaria_id JOIN postes p ON p.id=l.poste_id ORDER BY m.id DESC LIMIT 30')->fetchAll();
@@ -270,8 +425,9 @@ if($action==='list'){
  $allowed=['postes','luminarias','dispositivos','medicoes','ocorrencias','manutencoes','analises_ia','auditoria'];$tb=$_GET['table']??'';if(!in_array($tb,$allowed,true))jsonout(['erro'=>'Tabela inválida'],400);
  if($u['perfil']==='cidadao'&&$tb!=='postes')jsonout(['erro'=>'Permissão negada'],403);
  if($tb==='auditoria'&&$u['perfil']!=='administrador')jsonout(['erro'=>'Permissão negada'],403);
+ if($u['perfil']==='manutencao'&&!in_array($tb,['postes','luminarias','dispositivos'],true))jsonout(['erro'=>'Permissão negada'],403);
  $where=$tb==='postes'?' WHERE ativo=1':'';
- if($tb==='ocorrencias'){$rows=$db->query('SELECT o.*,p.codigo AS poste_codigo,p.bairro,(SELECT COUNT(*) FROM ocorrencia_fotos f WHERE f.ocorrencia_id=o.id) AS fotos_total FROM ocorrencias o JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id ORDER BY o.id DESC LIMIT 250')->fetchAll();}
+ if($tb==='ocorrencias'){$rows=$db->query('SELECT o.*,p.codigo AS poste_codigo,p.bairro,(SELECT COUNT(*) FROM ocorrencia_fotos f WHERE f.ocorrencia_id=o.id) AS fotos_total,COALESCE((SELECT v.manutencao_id FROM ordem_relatos v WHERE v.ocorrencia_id=o.id LIMIT 1),(SELECT m.id FROM manutencoes m WHERE m.ocorrencia_id=o.id ORDER BY m.id DESC LIMIT 1)) AS ordem_id,(SELECT m.status FROM manutencoes m WHERE m.id=(SELECT v.manutencao_id FROM ordem_relatos v WHERE v.ocorrencia_id=o.id LIMIT 1)) AS ordem_status,(SELECT m.descricao FROM manutencoes m WHERE m.id=COALESCE((SELECT v.manutencao_id FROM ordem_relatos v WHERE v.ocorrencia_id=o.id LIMIT 1),(SELECT m2.id FROM manutencoes m2 WHERE m2.ocorrencia_id=o.id ORDER BY m2.id DESC LIMIT 1))) AS relatorio_tecnico FROM ocorrencias o JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id ORDER BY o.id DESC LIMIT 250')->fetchAll();}
  else{$rows=$db->query("SELECT * FROM $tb$where ORDER BY id DESC LIMIT 250")->fetchAll();}if($tb==='dispositivos')foreach($rows as &$r)unset($r['token_hash']);jsonout(['dados'=>$rows]);
 }
 if($action==='create'&&$method==='POST'){
@@ -282,12 +438,13 @@ if($action==='create'&&$method==='POST'){
  $sql='INSERT INTO '.$tb.' ('.implode(',',$cols).') VALUES ('.implode(',',array_fill(0,count($cols),'?')).')';$id=execid($db,$sql,$vals);audit($db,$u['id'],'criar',$tb,(string)$id);jsonout(['ok'=>true,'id'=>$id,'device_token'=>$token??null]);
 }
 if($action==='review'&&$method==='POST'){
- require_user(['administrador','gestor','manutencao']);csrf_check();$v=body();if(!in_array($v['status']??'', ['confirmada','descartada'],true))jsonout(['erro'=>'Status inválido'],422);
+ require_user(['administrador','gestor']);csrf_check();$v=body();if(!in_array($v['status']??'', ['confirmada','descartada'],true))jsonout(['erro'=>'Status inválido'],422);
  $s=$db->prepare("UPDATE ocorrencias SET status=?,revisado_por=?,revisado_em=NOW(),ultima_movimentacao_em=NOW() WHERE id=? AND status='pendente'");$s->execute([$v['status'],$u['id'],$v['id']??0]);if(!$s->rowCount())jsonout(['erro'=>'Ocorrência indisponível para revisão'],409);audit($db,$u['id'],'validar_ocorrencia','ocorrencias',(string)$v['id'],$v['status']);jsonout(['ok'=>true]);
 }
 if($action==='maintenance'&&$method==='POST'){
- require_user(['administrador','gestor','manutencao']);csrf_check();$v=body();$s=$db->prepare("SELECT COUNT(*) FROM ocorrencias WHERE id=? AND status='confirmada'");$s->execute([$v['ocorrencia_id']??0]);if(!(int)$s->fetchColumn())jsonout(['erro'=>'É preciso confirmar a ocorrência antes de abrir a manutenção'],422);
- $id=execid($db,'INSERT INTO manutencoes (ocorrencia_id,responsavel_id,descricao) VALUES (?,?,?)',[$v['ocorrencia_id'],$u['id'],(string)($v['descricao']??'Verificar luminária')]);$db->prepare('UPDATE ocorrencias SET ultima_movimentacao_em=NOW() WHERE id=?')->execute([$v['ocorrencia_id']]);audit($db,$u['id'],'abrir_manutencao','manutencoes',(string)$id);jsonout(['ok'=>true,'id'=>$id]);
+ require_user(['administrador','gestor']);csrf_check();$v=body();$s=$db->prepare("SELECT COUNT(*) FROM ocorrencias WHERE id=? AND status='confirmada'");$s->execute([$v['ocorrencia_id']??0]);if(!(int)$s->fetchColumn())jsonout(['erro'=>'É preciso confirmar a ocorrência antes de abrir a manutenção'],422);
+ $dup=$db->prepare('SELECT id FROM manutencoes WHERE ocorrencia_id=? LIMIT 1');$dup->execute([$v['ocorrencia_id']??0]);if($dup->fetchColumn())jsonout(['erro'=>'Esta ocorrência já possui uma ordem de manutenção'],409);
+ $id=execid($db,'INSERT INTO manutencoes (ocorrencia_id,responsavel_id,descricao) VALUES (?,NULL,?)',[$v['ocorrencia_id'],(string)($v['descricao']??'Verificar luminária')]);$db->prepare('UPDATE ocorrencias SET ultima_movimentacao_em=NOW() WHERE id=?')->execute([$v['ocorrencia_id']]);audit($db,$u['id'],'abrir_manutencao','manutencoes',(string)$id);jsonout(['ok'=>true,'id'=>$id]);
 }
 
 // V3: comandos administrativos, registro de cidadão, pesquisa e geolocalização.
@@ -365,7 +522,7 @@ if($action==='profile'&&$method==='POST'){
  audit($db,$u['id'],'editar_perfil','usuarios',(string)$u['id']);jsonout(['ok'=>true,'usuario'=>$_SESSION['user']]);
 }
 if($action==='my_reports'){
- require_user(['cidadao']);$q=$db->prepare("SELECT o.id,o.titulo,o.descricao,o.status,o.criado_em,o.ultimo_alerta_em,o.ultima_movimentacao_em,p.codigo,p.bairro,p.endereco,m.status AS manutencao_status,(SELECT COUNT(*) FROM ocorrencia_fotos f WHERE f.ocorrencia_id=o.id) AS fotos_total FROM ocorrencias o JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id LEFT JOIN manutencoes m ON m.ocorrencia_id=o.id WHERE o.cidadao_id=? ORDER BY o.id DESC");$q->execute([$u['id']]);jsonout(['relatos'=>$q->fetchAll()]);
+ require_user(['cidadao']);$q=$db->prepare("SELECT o.id,o.titulo,o.descricao,o.status,o.criado_em,o.ultimo_alerta_em,o.ultima_movimentacao_em,p.codigo,p.bairro,p.endereco,COALESCE(ml.status,m.status) AS manutencao_status,(SELECT COUNT(*) FROM ocorrencia_fotos f WHERE f.ocorrencia_id=o.id) AS fotos_total,COALESCE(ml.id,(SELECT m2.id FROM manutencoes m2 WHERE m2.ocorrencia_id=o.id ORDER BY m2.id DESC LIMIT 1)) AS ordem_id,COALESCE(ml.descricao,m.descricao) AS relatorio_tecnico FROM ocorrencias o JOIN luminarias l ON l.id=o.luminaria_id JOIN postes p ON p.id=l.poste_id LEFT JOIN ordem_relatos v ON v.ocorrencia_id=o.id LEFT JOIN manutencoes ml ON ml.id=v.manutencao_id LEFT JOIN manutencoes m ON m.ocorrencia_id=o.id WHERE o.cidadao_id=? ORDER BY o.id DESC");$q->execute([$u['id']]);jsonout(['relatos'=>$q->fetchAll()]);
 }
 if($action==='alert_report'&&$method==='POST'){
  require_user(['cidadao']);csrf_check();$id=(int)(body()['id']??0);
