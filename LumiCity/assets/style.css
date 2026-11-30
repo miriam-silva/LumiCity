@@ -179,3 +179,72 @@ html,body{min-height:100%;overflow-x:hidden}.shell{align-items:stretch}.sidebar{
 .dark-mode .scenario-device-label small{color:#b7c9e2}
 .dark-mode #scenario-list .scenario-device-row select{background:#13243b;color:#fff;border-color:#5a7294}
 @media(max-width:650px){.scenario-device-row{grid-template-columns:1fr;gap:10px}#scenario-list .scenario-device-row select{max-width:none}}
+
+/* LXI: menu expansível responsivo, com feedback de gravação */
+.lc-mobile-nav-toggle{display:none;width:100%;border:1px solid #3b5275;background:#223755;color:#f6fbff;border-radius:10px;padding:12px 14px;font:inherit;font-weight:700;align-items:center;justify-content:space-between;gap:12px}
+.lc-avatar-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+#lc-busy{position:fixed;left:50%;bottom:22px;transform:translate(-50%,15px);opacity:0;pointer-events:none;z-index:1500;background:#142b43;color:white;padding:12px 18px;border-radius:11px;display:flex;align-items:center;gap:12px;box-shadow:0 12px 30px #0003;transition:opacity .15s,transform .15s}
+#lc-busy.lc-busy-visible{opacity:1;transform:translate(-50%,0)}
+.lc-spinner{width:17px;height:17px;border-radius:50%;border:2px solid #9ac8d3;border-top-color:#24d4af;animation:lc-spin .7s linear infinite}
+@keyframes lc-spin{to{transform:rotate(360deg)}}
+@media(max-width:1024px){
+ .shell{display:block}
+ .lc-mobile-nav-toggle{display:flex;margin-top:15px}
+ .sidebar{height:auto;min-height:0;position:relative;padding:18px 16px 16px}
+ .sidebar #nav{display:none;overflow:visible;flex-direction:column;max-height:none;margin-top:9px;gap:5px}
+ .sidebar.lc-nav-open #nav{display:flex}
+ .sidebar #nav-settings{display:none;margin-top:9px}
+ .sidebar.lc-nav-open #nav-settings:not(.hidden){display:grid}
+ .sidebar .nav-item{white-space:normal;width:100%}
+ .sidebar .sidebar-bottom{display:flex;margin-top:14px;flex-direction:column}
+ .sidebar .sim-chip{margin-bottom:6px}
+ .sidebar .logout{display:none}
+ .main{min-width:0;overflow-x:hidden}
+ .panel,.table-wrap{min-width:0}
+ .lc-avatar-actions .btn{flex:1;min-width:120px}
+}
+@media(prefers-reduced-motion:reduce){.lc-spinner{animation:none}}
+
+/* LumiCity — correção da altura do menu responsivo */
+@media (max-width: 1024px) {
+
+  .shell {
+    display: block !important;
+    min-height: 0 !important;
+    height: auto !important;
+  }
+
+  .sidebar {
+    position: relative !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    inset: auto !important;
+  }
+
+  .sidebar-bottom {
+    margin-top: 16px !important;
+  }
+
+  .main {
+    width: 100% !important;
+    min-width: 0 !important;
+    margin-left: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
+
+}
+
+/* LumiCity — impedir a exibição do painel antes do login */
+#app.hidden,
+#auth.hidden {
+    display: none !important;
+}
+
+/* Garantir que o painel só apareça quando autenticado */
+#app.shell.hidden {
+    display: none !important;
+}

@@ -1,6 +1,10 @@
 <?php
 declare(strict_types=1);
+
+ob_start();
+
 require dirname(__DIR__).'/includes/bootstrap.php';
+
 
 // V3: configuração por categoria e códigos Unicode estáveis.
 function reference_watts(string $kind): float {return match($kind){'poste_led'=>120.0,'luminaria_led'=>60.0,'luminaria_convencional'=>150.0,default=>100.0};}
@@ -58,6 +62,50 @@ if($action==='google_auth'&&$method==='POST'){
  audit($db,(int)$u['id'],'login_google','usuarios',(string)$u['id']);
  jsonout(['usuario'=>$_SESSION['user'],'csrf'=>$_SESSION['csrf']]);
 }
+// IA generativa opcional e supervisionada: execução manual, sem alterar ocorrências/ordens.
+if($action==='ia_diagnostico' && $method==='POST'){
+ $actor=require_user(['administrador','gestor']);csrf_check();
+ $payload=body();$mid=filter_var($payload['medicao_id']??null,FILTER_VALIDATE_INT);
+ if(!$mid || $mid<1)jsonout(['erro'=>'Selecione uma medição válida'],422);
+ $db=db();
+ $q=$db->prepare('SELECT m.id,m.luminosidade,m.corrente,m.tensao,m.consumo_energia,m.presenca,m.estado_luminaria,m.timestamp_medicao,l.potencia_nominal_w,a.tipo AS triagem,a.justificativa AS triagem_justificativa FROM medicoes m JOIN dispositivos d ON d.id=m.dispositivo_id JOIN luminarias l ON l.id=d.luminaria_id LEFT JOIN analises_ia a ON a.medicao_id=m.id WHERE m.id=? LIMIT 1');
+ $q->execute([$mid]);$reading=$q->fetch();if(!$reading)jsonout(['erro'=>'Medição não localizada'],404);
+ $key=trim(envv('GEMINI_API_KEY'));if($key==='')jsonout(['erro'=>'IA não configurada. Defina GEMINI_API_KEY apenas no servidor.'],503);
+ if(!function_exists('curl_init'))jsonout(['erro'=>'Extensão PHP cURL indisponível'],503);
+ $count=$db->prepare('SELECT COUNT(*) FROM ia_requisicoes WHERE usuario_id=? AND criado_em>=DATE_SUB(NOW(),INTERVAL 1 DAY)');$count->execute([$actor['id']]);
+ if((int)$count->fetchColumn()>=20)jsonout(['erro'=>'Limite de 20 análises por usuário em 24 horas'],429);
+ if(!empty($_SESSION['last_ai_request']) && time()-(int)$_SESSION['last_ai_request']<30)jsonout(['erro'=>'Espere 30 segundos antes de solicitar outra análise'],429);
+ $_SESSION['last_ai_request']=time();
+ $prompt=$db->query("SELECT id,versao,conteudo FROM ia_prompts WHERE nome='diagnostico_luminaria' AND ativo=1 ORDER BY id DESC LIMIT 1")->fetch();
+ if(!$prompt)jsonout(['erro'=>'Prompt de IA não instalado. Execute a migração SQL.'],503);
+ $model='gemini-3.1-flash-lite';
+ $base=['id_medicao'=>(int)$reading['id'],'momento_utc'=>$reading['timestamp_medicao'],'luminosidade'=>(float)$reading['luminosidade'],'corrente_a'=>(float)$reading['corrente'],'tensao_v'=>(float)$reading['tensao'],'potencia_medida_w'=>(float)$reading['consumo_energia'],'potencia_nominal_w'=>(float)$reading['potencia_nominal_w'],'presenca'=>(bool)$reading['presenca'],'estado_luminaria'=>$reading['estado_luminaria'],'triagem_por_regras'=>$reading['triagem'],'justificativa_regras'=>$reading['triagem_justificativa']];
+ $start=microtime(true);$status='erro';$answer=null;$error='';$inputTokens=null;$outputTokens=null;
+ try {
+  $request=['systemInstruction'=>['parts'=>[['text'=>$prompt['conteudo']]]], 'contents'=>[['role'=>'user','parts'=>[['text'=>json_encode($base,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)]]]],'generationConfig'=>['responseMimeType'=>'application/json','temperature'=>0.1,'maxOutputTokens'=>900]];
+  $ch=curl_init('https://generativelanguage.googleapis.com/v1beta/models/'.$model.':generateContent');
+  curl_setopt_array($ch,[CURLOPT_POST=>true,CURLOPT_HTTPHEADER=>['Content-Type: application/json','x-goog-api-key: '.$key],CURLOPT_POSTFIELDS=>json_encode($request,JSON_THROW_ON_ERROR),CURLOPT_RETURNTRANSFER=>true,CURLOPT_CONNECTTIMEOUT=>5,CURLOPT_TIMEOUT=>22,CURLOPT_FOLLOWLOCATION=>false,CURLOPT_SSL_VERIFYPEER=>true,CURLOPT_SSL_VERIFYHOST=>2,CURLOPT_PROTOCOLS=>CURLPROTO_HTTPS]);
+  $raw=curl_exec($ch);$http=(int)curl_getinfo($ch,CURLINFO_HTTP_CODE);$curlError=curl_error($ch);curl_close($ch);
+  if($raw===false||$http!==200)throw new RuntimeException($raw===false?'Falha de rede: '.$curlError:'API retornou HTTP '.$http);
+  $response=json_decode($raw,true,512,JSON_THROW_ON_ERROR);
+  $candidate=(string)($response['candidates'][0]['content']['parts'][0]['text']??'');
+  if($candidate===''||strlen($candidate)>20000)throw new RuntimeException('Resposta de IA ausente ou excessiva');
+  $decoded=json_decode($candidate,true,512,JSON_THROW_ON_ERROR);
+  if(!is_array($decoded))throw new RuntimeException('Formato inválido');
+  $categoria=$decoded['categoria']??null;$prioridade=$decoded['prioridade']??null;$explicacao=$decoded['explicacao']??null;$recomendacao=$decoded['recomendacao']??null;
+  if(!in_array($categoria,['normal','possivel_falha','consumo_anormal','inconclusivo'],true)||!in_array($prioridade,['baixa','media','alta'],true)||!is_string($explicacao)||!is_string($recomendacao)||mb_strlen($explicacao)>800||mb_strlen($recomendacao)>800||mb_strlen(trim($explicacao))<10||mb_strlen(trim($recomendacao))<10)throw new RuntimeException('Resposta não passou pela validação de campos');
+  $answer=['categoria'=>$categoria,'prioridade'=>$prioridade,'explicacao'=>trim($explicacao),'recomendacao'=>trim($recomendacao),'precisa_validacao_humana'=>true];
+  $inputTokens=isset($response['usageMetadata']['promptTokenCount'])?(int)$response['usageMetadata']['promptTokenCount']:null;
+  $outputTokens=isset($response['usageMetadata']['candidatesTokenCount'])?(int)$response['usageMetadata']['candidatesTokenCount']:null;
+  $status='sucesso';
+ }catch(Throwable $ex){$error=mb_substr($ex->getMessage(),0,180);error_log('LumiCity Gemini: '.$error);}
+ $duration=(int)round((microtime(true)-$start)*1000);
+ $save=$db->prepare('INSERT INTO ia_requisicoes(usuario_id,medicao_id,prompt_id,modelo,status,entrada_json,saida_json,latencia_ms,tokens_entrada,tokens_saida,erro_resumido) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
+ $save->execute([$actor['id'],$mid,$prompt['id'],$model,$status,json_encode($base,JSON_UNESCAPED_UNICODE),$answer?json_encode($answer,JSON_UNESCAPED_UNICODE):null,$duration,$inputTokens,$outputTokens,$error?:null]);
+ $requestId=(int)$db->lastInsertId();audit($db,(int)$actor['id'],'consultar_ia','medicoes',(string)$mid,'Solicitação #'.$requestId.'; '.$status.'; prompt '.$prompt['versao']);
+ if($status!=='sucesso')jsonout(['erro'=>'A análise por IA falhou ou está indisponível. A triagem por regras continua funcionando.','registro_id'=>$requestId],502);
+ jsonout(['ok'=>true,'registro_id'=>$requestId,'modelo'=>$model,'prompt_versao'=>$prompt['versao'],'latencia_ms'=>$duration,'tokens_entrada'=>$inputTokens,'tokens_saida'=>$outputTokens,'resultado'=>$answer,'aviso'=>'Sugestão não vinculante. Nenhuma ocorrência ou ordem foi criada pela IA.']);
+}
 if($action==='setup_status'){ $db=db(); jsonout(['setup_required'=>(int)$db->query('SELECT COUNT(*) FROM usuarios')->fetchColumn()===0]); }
 if($action==='setup'&&$method==='POST'){
  $db=db();if((int)$db->query('SELECT COUNT(*) FROM usuarios')->fetchColumn()>0)jsonout(['erro'=>'Configuração já realizada'],403);
@@ -95,10 +143,187 @@ if($action==='ingest'&&$method==='POST'){
  if($tipo!=='normal')execid($db,'INSERT INTO ocorrencias (luminaria_id,analise_id,titulo,descricao) VALUES (?,?,?,?)',[$dev['luminaria_id'],$aid,$tipo,$why]);
  jsonout(['ok'=>true,'duplicada'=>false,'medicao_id'=>$id,'analise'=>['tipo'=>$tipo,'score'=>$score,'justificativa'=>$why,'metodo'=>'regras_estatisticas_v1']]);
 }
+
+/*
+ * Motor IoT em nuvem — execução pelo cron-job.org.
+ * Gera um ciclo de medições simuladas por chamada autenticada.
+ */
+if ($action === 'iot_cron') {
+    if ($method !== 'POST') {
+        jsonout(['erro' => 'Método não permitido'], 405);
+    }
+
+    $secret = envv('CRON_SECRET');
+    $received = (string) ($_SERVER['HTTP_X_CRON_SECRET'] ?? '');
+
+    if ($secret === '' || $received === '' ||
+        !hash_equals($secret, $received)) {
+        jsonout(['erro' => 'Não autorizado'], 401);
+    }
+
+    $db = db();
+
+    // Impede dois ciclos simultâneos.
+    $locked = (int) $db
+        ->query("SELECT GET_LOCK('lumicity_iot_cron', 0)")
+        ->fetchColumn();
+
+    if ($locked !== 1) {
+        jsonout(['ok' => true, 'status' => 'execucao_em_andamento']);
+    }
+
+    $result = [];
+
+    try {
+        // Evita ciclos repetidos em menos de 45 segundos.
+        $recent = (int) $db->query("
+            SELECT COUNT(*)
+            FROM medicoes
+            WHERE origem = 'simulada'
+              AND timestamp_medicao >=
+                  DATE_SUB(UTC_TIMESTAMP(), INTERVAL 45 SECOND)
+        ")->fetchColumn();
+
+        if ($recent > 0) {
+            $result = [
+                'ok' => true,
+                'status' => 'ciclo_recente',
+                'geradas' => 0
+            ];
+        } else {
+            $stmt = $db->query("
+                SELECT
+                    d.id AS dispositivo_id,
+                    d.device_id,
+                    l.potencia_nominal_w,
+                    COALESCE(c.cenario, 'normal') AS cenario
+                FROM dispositivos d
+                JOIN luminarias l ON l.id = d.luminaria_id
+                JOIN postes p ON p.id = l.poste_id
+                LEFT JOIN simulacao_config c
+                    ON c.dispositivo_id = d.id
+                WHERE d.ativo = 1 AND p.ativo = 1
+                ORDER BY d.id
+                LIMIT 50
+            ");
+
+            $devices = $stmt->fetchAll();
+            $generated = 0;
+
+            $db->beginTransaction();
+
+            try {
+                $insert = $db->prepare("
+                    INSERT INTO medicoes
+                    (dispositivo_id, timestamp_medicao,
+                     luminosidade, corrente, tensao,
+                     consumo_energia, presenca,
+                     estado_luminaria, origem)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'simulada')
+                ");
+
+                $analysis = $db->prepare("
+                    INSERT INTO analises_ia
+                    (medicao_id, tipo, score,
+                     justificativa, latencia_ms, qualidade)
+                    VALUES (?, ?, ?, ?, 0, 'suficiente')
+                ");
+
+                foreach ($devices as $device) {
+                    $scenario = $device['cenario'];
+
+                    if (!in_array($scenario, ['normal', 'falha', 'consumo'], true)) {
+                        $scenario = 'normal';
+                    }
+
+                    $nominal = (float) $device['potencia_nominal_w'];
+                    $voltage = round(218 + mt_rand(0, 50) / 10, 2);
+
+                    $watts = match ($scenario) {
+                        'falha' => round(mt_rand(0, 5) / 10, 2),
+                        'consumo' => round($nominal * 1.8, 2),
+                        default => round(
+                            $nominal * (0.92 + mt_rand(0, 16) / 100), 2
+                        )
+                    };
+
+                    $current = round($watts / $voltage, 3);
+                    $lux = $scenario === 'falha'
+                        ? mt_rand(0, 4)
+                        : mt_rand(72, 94);
+
+                    $state = $scenario === 'falha' ? 'falha' : 'ligada';
+
+                    $timestamp = gmdate('Y-m-d H:i:s')
+                        . '.' . sprintf('%03d', mt_rand(0, 999));
+
+                    $insert->execute([
+                        $device['dispositivo_id'],
+                        $timestamp,
+                        $lux,
+                        $current,
+                        $voltage,
+                        $watts,
+                        mt_rand(0, 1),
+                        $state
+                    ]);
+
+                    $measurementId = (int) $db->lastInsertId();
+
+                    $type = match ($scenario) {
+                        'falha' => 'possivel_falha',
+                        'consumo' => 'consumo_anormal',
+                        default => 'normal'
+                    };
+
+                    $score = match ($scenario) {
+                        'falha' => 0.90,
+                        'consumo' => 0.78,
+                        default => 0.05
+                    };
+
+                    $reason = match ($scenario) {
+                        'falha' => 'Simulação: falha de iluminação.',
+                        'consumo' => 'Simulação: consumo acima do nominal.',
+                        default => 'Medição simulada dentro dos limites.'
+                    };
+
+                    $analysis->execute([
+                        $measurementId,
+                        $type,
+                        $score,
+                        $reason
+                    ]);
+
+                    $generated++;
+                }
+
+                $db->commit();
+            } catch (Throwable $e) {
+                if ($db->inTransaction()) {
+                    $db->rollBack();
+                }
+                throw $e;
+            }
+
+            $result = [
+                'ok' => true,
+                'status' => 'executado',
+                'geradas' => $generated,
+                'origem' => 'simulacao_iot'
+            ];
+        }
+    } finally {
+        $db->query("SELECT RELEASE_LOCK('lumicity_iot_cron')");
+    }
+
+    jsonout($result);
+}
+
 $u=require_user();$db=db();
 if(($u['trocar_senha']??false) && !in_array($action,['me','change_password','logout','profile'],true))jsonout(['erro'=>'Troca de senha obrigatória antes de utilizar o sistema'],403);
 // V4 - fotografias armazenadas fora de htdocs para impedir acesso direto.
-function report_photo_dir(): string {return dirname(__DIR__,3).DIRECTORY_SEPARATOR.'lumicity_uploads';}
+function report_photo_dir(): string {return dirname(__DIR__,2).DIRECTORY_SEPARATOR.'lumicity_uploads';}
 if($action==='report_photo' && $method==='GET'){
  $id=(int)($_GET['id']??0);$index=(int)($_GET['index']??-1);
  if($id<1||$index<0||$index>2)jsonout(['erro'=>'Imagem inválida'],400);
@@ -251,7 +476,7 @@ if($action==='users_create'&&$method==='POST'){
  $id=execid($db,'INSERT INTO usuarios (nome,email,senha_hash,perfil,trocar_senha) VALUES (?,?,?,?,1)',[trim($v['nome']),$v['email'],password_hash($v['senha'],PASSWORD_DEFAULT),$v['perfil']]);audit($db,$u['id'],'criar_usuario','usuarios',(string)$id);jsonout(['ok'=>true,'id'=>$id]);
 }
 // V11: evidências de conclusão ficam fora de htdocs e só são servidas com sessão.
-function maintenance_photo_dir(): string {return dirname(__DIR__,3).DIRECTORY_SEPARATOR.'lumicity_maintenance_uploads';}
+function maintenance_photo_dir(): string {return dirname(__DIR__,2).DIRECTORY_SEPARATOR.'lumicity_maintenance_uploads';}
 if($action==='maintenance_photos'){require_user(['administrador','gestor','manutencao']);$id=(int)($_GET['id']??0);$q=$db->prepare('SELECT id FROM manutencao_fotos WHERE manutencao_id=? ORDER BY id');$q->execute([$id]);jsonout(['fotos'=>$q->fetchAll()]);}
 if($action==='maintenance_photo'&&$method==='GET'){
  $id=(int)($_GET['id']??0);$q=$db->prepare('SELECT arquivo,mime FROM manutencao_fotos WHERE id=?');$q->execute([$id]);$f=$q->fetch();if(!$f)jsonout(['erro'=>'Foto não encontrada'],404);
@@ -490,13 +715,43 @@ if($action==='change_password'&&$method==='POST'){
  $_SESSION['user']['trocar_senha']=false;audit($db,$u['id'],'trocar_senha','usuarios',(string)$u['id']);jsonout(['ok'=>true]);
 }
 // V5 - fotografia de perfil com validação de conteúdo e armazenamento privado.
-function avatar_folder(): string {return dirname(__DIR__,3).DIRECTORY_SEPARATOR.'lumicity_avatars';}
-if($action==='avatar_view'&&$method==='GET'){
- $q=$db->prepare('SELECT avatar_file FROM usuarios WHERE id=?');$q->execute([$u['id']]);$name=$q->fetchColumn();
- if(!$name||!preg_match('/^[a-f0-9]{40}\.(jpg|png|webp)$/',$name)) {http_response_code(404);exit;}
- $path=avatar_folder().DIRECTORY_SEPARATOR.$name;if(!is_file($path)){http_response_code(404);exit;}
- $mime=(new finfo(FILEINFO_MIME_TYPE))->file($path);if(!in_array($mime,['image/jpeg','image/png','image/webp'],true)){http_response_code(404);exit;}
- header('Content-Type: '.$mime);header('Cache-Control: private, no-store');header('X-Content-Type-Options: nosniff');readfile($path);exit;
+function avatar_folder(): string {return dirname(__DIR__,2).DIRECTORY_SEPARATOR.'lumicity_avatars';}
+
+if ($action === 'avatar_view' && $method === 'GET') {
+    $q = $db->prepare('SELECT avatar_file FROM usuarios WHERE id=?');
+    $q->execute([$u['id']]);
+    $name = $q->fetchColumn();
+
+    if (!$name || !preg_match('/^[a-f0-9]{40}\.(jpg|png|webp)$/', $name)) {
+        http_response_code(404);
+        exit;
+    }
+
+    $path = avatar_folder() . DIRECTORY_SEPARATOR . $name;
+
+    if (!is_file($path)) {
+        http_response_code(404);
+        exit;
+    }
+
+    $mime = (new finfo(FILEINFO_MIME_TYPE))->file($path);
+
+    if (!in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+        http_response_code(404);
+        exit;
+    }
+
+    // Remove qualquer saída acidental anterior à imagem.
+    if (ob_get_length() !== false) {
+        ob_clean();
+    }
+
+    header('Content-Type: ' . $mime);
+    header('Cache-Control: private, no-store');
+    header('X-Content-Type-Options: nosniff');
+
+    readfile($path);
+    exit;
 }
 if($action==='avatar_upload'&&$method==='POST'){
  csrf_check();$f=$_FILES['foto']??null;
@@ -508,6 +763,56 @@ if($action==='avatar_upload'&&$method==='POST'){
  $db->prepare('UPDATE usuarios SET avatar_file=? WHERE id=?')->execute([$name,$u['id']]);if($old && preg_match('/^[a-f0-9]{40}\.(jpg|png|webp)$/',$old))@unlink($dir.DIRECTORY_SEPARATOR.$old);
  audit($db,$u['id'],'foto_perfil','usuarios',(string)$u['id']);jsonout(['ok'=>true]);
 }
+
+/*
+ * Remoção segura da fotografia de perfil.
+ * Acesso apenas ao usuário autenticado.
+ */
+if (in_array($action, ['avatar_delete', 'avatar_remove'], true)
+    && $method === 'POST') {
+
+    csrf_check();
+
+    $q = $db->prepare(
+        'SELECT avatar_file FROM usuarios WHERE id = ?'
+    );
+    $q->execute([$u['id']]);
+    $name = $q->fetchColumn();
+
+    // Remove a referência no banco de dados.
+    $update = $db->prepare(
+        'UPDATE usuarios SET avatar_file = NULL WHERE id = ?'
+    );
+    $update->execute([$u['id']]);
+
+    // Exclui somente o arquivo válido da pasta privada.
+    if (
+        is_string($name) &&
+        preg_match('/^[a-f0-9]{40}\.(jpg|png|webp)$/', $name)
+    ) {
+        $path = avatar_folder() . DIRECTORY_SEPARATOR . $name;
+
+        if (is_file($path)) {
+            if (!unlink($path)) {
+                error_log('LumiCity: falha ao excluir avatar.');
+            }
+        }
+    }
+
+    audit(
+        $db,
+        (int) $u['id'],
+        'remover_foto_perfil',
+        'usuarios',
+        (string) $u['id']
+    );
+
+    jsonout([
+        'ok' => true,
+        'mensagem' => 'Fotografia removida com sucesso.'
+    ]);
+}
+
 if($action==='account_deactivate'&&$method==='POST'){
  csrf_check();$v=body();if(($v['confirmacao']??'')!=='DESATIVAR')jsonout(['erro'=>'Digite DESATIVAR para confirmar'],422);
  $q=$db->prepare('SELECT senha_hash FROM usuarios WHERE id=? AND ativo=1');$q->execute([$u['id']]);$hash=$q->fetchColumn();if(!$hash||!password_verify((string)($v['senha']??''),(string)$hash))jsonout(['erro'=>'Senha incorreta'],401);

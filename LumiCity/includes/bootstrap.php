@@ -1,6 +1,21 @@
 <?php
 declare(strict_types=1);
 session_start();
+
+$configPath = dirname(__DIR__, 2) . '/lumicity-private/config.php';
+if (!is_file($configPath)) {
+    throw new RuntimeException('Arquivo de configuração privada não encontrado.');
+}
+$config = require $configPath;
+if (!is_array($config)) {
+    throw new RuntimeException('Configuração privada inválida.');
+}
+foreach ($config as $key => $value) {
+    if (!is_string($key) || !is_string($value)) {
+        throw new RuntimeException('Formato de configuração inválido.');
+    }
+    putenv($key . '=' . $value);
+}
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: same-origin');
 function envv(string $key, string $default=''): string { return (string)(getenv($key) ?: $default); }
